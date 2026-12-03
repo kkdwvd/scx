@@ -814,6 +814,59 @@ impl<'a> CpuManager<'a> {
             }
         }
 
+        // A recipient can still be below its protected minimum: an unpinned
+        // one is assigned unclaimed CPUs only, and none are left for it when
+        // the claims and the requested minimums cover the domain. It takes
+        // the CPUs it lacks from the recipient holding the most. A donor
+        // keeps its preferred floor and its requested minimum while any
+        // donor can give from above those, and its protected minimum once
+        // none can.
+        let mut below_protected: Vec<&CpuRecipient> = recipients
+            .iter()
+            .filter(|recipient| recipient.minimum.protected > 0)
+            .collect();
+        below_protected.sort_by_key(|recipient| recipient.id);
+        for recipient in below_protected {
+            loop {
+                let assigned = recipient_cpus.get(&recipient.id).map_or(0, Cpumask::weight);
+                if assigned >= recipient.minimum.protected {
+                    break;
+                }
+                // The donor's highest CPU that the recipient is allowed.
+                let donor_above = |floor: fn(&CpuMinimum) -> usize| {
+                    recipients
+                        .iter()
+                        .filter(|donor| donor.id != recipient.id)
+                        .filter_map(|donor| {
+                            let cpus = recipient_cpus.get(&donor.id)?;
+                            let cpu = cpus.and(&recipient.allowed).iter().last()?;
+                            (cpus.weight() > floor(&donor.minimum).max(1)).then_some((
+                                cpus.weight(),
+                                donor.id,
+                                cpu,
+                            ))
+                        })
+                        .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
+                };
+                let Some((_, donor, cpu)) =
+                    donor_above(|minimum| minimum.preferred_floor().max(minimum.requested))
+                        .or_else(|| donor_above(|minimum| minimum.protected))
+                else {
+                    break;
+                };
+                recipient_cpus
+                    .get_mut(&donor)
+                    .expect("donor missing assignment")
+                    .clear_cpu(cpu)
+                    .ok();
+                recipient_cpus
+                    .entry(recipient.id)
+                    .or_insert_with(Cpumask::new)
+                    .set_cpu(cpu)
+                    .ok();
+            }
+        }
+
         // Phase 5: Verify the legacy non-empty invariant and every explicit
         // protected minimum.
         for recipient in recipients {
