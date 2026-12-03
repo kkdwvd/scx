@@ -4175,4 +4175,154 @@ mod tests {
         let total: usize = assignments.iter().map(|a| a.primary.weight()).sum();
         assert_eq!(total, 56, "All CPUs must be assigned");
     }
+
+    // ==================== Unpinned recipients without unclaimed CPUs ====================
+
+    /// Every recipient has a CPU, no CPU has two owners, and the assignments
+    /// cover all `nr_cpus` CPUs.
+    fn assert_partition(assignments: &[CpuAssignment], nr_cpus: usize) {
+        let mut seen = Cpumask::new();
+        for assignment in assignments {
+            assert!(
+                assignment.primary.weight() >= 1,
+                "recipient {} has no CPU",
+                assignment.id
+            );
+            assert_eq!(
+                seen.and(&assignment.primary).weight(),
+                0,
+                "recipient {} shares a CPU with another recipient",
+                assignment.id
+            );
+            seen = seen.or(&assignment.primary);
+        }
+        assert_eq!(seen.weight(), nr_cpus);
+    }
+
+    #[test]
+    fn test_unpinned_configured_cell_keeps_cpu_when_claims_cover_domain() {
+        // A cell config on a 252-CPU host. Three container cgroups leave six
+        // CPUs unclaimed, which cell 0 and the cell of a cgroup without a
+        // cpuset share. Two containers restart: their new cgroups exist next
+        // to the old ones for a few seconds, and one of them claims those six
+        // CPUs.
+        let domain = cpumask_for_range(252);
+        let cpus = |cpulist: &str| cpumask_from_cpulist(252, cpulist);
+        let recipients = vec![
+            CpuRecipient::root(0, 1.0, &domain, 2).with_preferred_minimum(1),
+            CpuRecipient::unpinned(1, 1.0, &domain).with_preferred_minimum(1),
+            CpuRecipient::pinned(
+                2,
+                1.0,
+                &cpus("41-47,80-93,103-106,110-125,167-173,206-219,229-232,236-251"),
+            )
+            .with_preferred_minimum(2),
+            CpuRecipient::pinned(3, 1.0, &cpus("48-79,94-102,174-205,220-228"))
+                .with_preferred_minimum(2),
+            CpuRecipient::pinned(4, 1.0, &cpus("0-40,126-166")).with_preferred_minimum(2),
+            CpuRecipient::pinned(
+                5,
+                1.0,
+                &cpus("32-40,57-60,64-79,94-102,107-109,158-166,183-186,190-205,220-228,233-235"),
+            )
+            .with_preferred_minimum(2),
+            CpuRecipient::pinned(6, 1.0, &cpus("0-31,48-56,126-157,174-182"))
+                .with_preferred_minimum(2),
+        ];
+
+        let (assignments, _) = CellManager::compute_configured_cell_cpu_assignments(
+            &domain,
+            &recipients,
+            true,
+            &HashMap::new(),
+        )
+        .expect("the unpinned cell should take a CPU from a pinned cell");
+
+        assert_partition(&assignments, 252);
+        assert_eq!(find_assignment(&assignments, 0).primary.weight(), 2);
+        assert_eq!(find_assignment(&assignments, 1).primary.weight(), 1);
+        // The pinned cells stay inside their cpusets.
+        for recipient in recipients.iter().filter(|r| r.claimed.is_some()) {
+            let primary = &find_assignment(&assignments, recipient.id).primary;
+            assert_eq!(primary.and(&recipient.allowed.not()).weight(), 0);
+            assert!(primary.weight() >= 2);
+        }
+    }
+
+    #[test]
+    fn test_new_cell_without_cpuset_keeps_cpu_when_claims_cover_domain() {
+        // A 176-CPU host where one container claims all but the two CPUs
+        // held out for cell 0. A second container cgroup appears, and the
+        // scheduler sees it before its cpuset.cpus is written.
+        let tmp = TempDir::new().unwrap();
+        let old = tmp.path().join("a-old");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("cpuset.cpus"), "0-86,88-174\n").unwrap();
+        std::fs::create_dir(tmp.path().join("b-new")).unwrap();
+
+        let mgr = CellManager::new_with_path_opts(
+            tmp.path().to_path_buf(),
+            256,
+            cpumask_for_range(176),
+            HashSet::new(),
+            2,
+            HashMap::new(),
+        )
+        .unwrap();
+        let new_id = mgr.find_cell_by_name("b-new").unwrap().cell_id;
+        let old_id = mgr.find_cell_by_name("a-old").unwrap().cell_id;
+
+        let assignments = mgr
+            .compute_cpu_assignments(true)
+            .expect("the new cell should take a CPU from the pinned cell");
+        assert_partition(&assignments, 176);
+        assert_eq!(
+            find_assignment(&assignments, 0).primary.to_cpulist(),
+            "87,175"
+        );
+        assert_eq!(find_assignment(&assignments, new_id).primary.weight(), 1);
+        assert_eq!(find_assignment(&assignments, old_id).primary.weight(), 173);
+
+        let demands: HashMap<u32, f64> = [(0, 5.0), (old_id, 60.0), (new_id, 0.0)].into();
+        let assignments = mgr
+            .compute_demand_cpu_assignments(&demands, true)
+            .expect("the new cell should take a CPU from the pinned cell");
+        assert_partition(&assignments, 176);
+        assert_eq!(find_assignment(&assignments, new_id).primary.weight(), 1);
+    }
+
+    #[test]
+    fn test_protected_minimum_spares_requested_minimum() {
+        // Cell 0 holds exactly its requested minimum, so the unpinned cell
+        // takes its CPU from the pinned cell, not from cell 0.
+        let domain = cpumask_for_range(8);
+        let recipients = vec![
+            CpuRecipient::root(0, 1.0, &domain, 2),
+            CpuRecipient::pinned(1, 1.0, &cpumask_from_cpulist(8, "0-5")),
+            CpuRecipient::unpinned(2, 1.0, &domain),
+        ];
+
+        let assignments =
+            CellManager::compute_cpu_assignments_for(&domain, &recipients, false).unwrap();
+
+        assert_partition(&assignments, 8);
+        assert_eq!(find_assignment(&assignments, 0).primary.to_cpulist(), "6-7");
+        assert_eq!(find_assignment(&assignments, 1).primary.weight(), 5);
+        assert_eq!(find_assignment(&assignments, 2).primary.weight(), 1);
+    }
+
+    #[test]
+    fn test_protected_minimum_without_donor_is_an_error() {
+        // Two cells pinned to the same single CPU cannot both get one.
+        let domain = cpumask_for_range(4);
+        let recipients = vec![
+            CpuRecipient::root(0, 1.0, &domain, 1),
+            CpuRecipient::pinned(1, 1.0, &cpumask_from_cpulist(4, "3")),
+            CpuRecipient::pinned(2, 1.0, &cpumask_from_cpulist(4, "3")),
+        ];
+
+        let err = CellManager::compute_cpu_assignments_for(&domain, &recipients, false)
+            .expect_err("one CPU cannot serve two pinned cells");
+        assert!(format!("{err:#}").contains("has 0 CPUs assigned, below required minimum 1"));
+    }
 }
