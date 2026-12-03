@@ -74,7 +74,7 @@ UEI_DEFINE(uei);
 struct cell_map cells SEC(".maps");
 
 /* Forward declaration for init_cgrp_ctx_with_ancestors (defined later) */
-static int init_cgrp_ctx_with_ancestors(struct cgroup *cgrp);
+static int init_cgrp_ctx_with_ancestors(struct cgroup *cgrp, bool may_fail);
 
 /*
  * We store per-cpu values along with per-cell values. Helper functions to
@@ -1556,15 +1556,26 @@ static bool cgrp_is_dying(struct cgroup *cgrp)
 }
 
 /*
+ * Set by mitosis_init() once its walk over the cgroup hierarchy has created
+ * the cgrp_ctx of every cgroup.
+ */
+static bool cgrp_ctxs_ready;
+
+/*
  * Cgroup initialization - creates cgrp_ctx. Root cgroup is assigned cell 0.
  * Other cgroups inherit their parent's cell until userspace assigns them
  * explicitly via apply_cell_config().
+ *
+ * With @may_fail, failing to create the cgrp_ctx is not a scheduler error and
+ * only returns -ENOMEM.
  */
-static int init_cgrp_ctx(struct cgroup *cgrp)
+static int init_cgrp_ctx(struct cgroup *cgrp, bool may_fail)
 {
 	struct cgrp_ctx *cgc;
 
 	if (!(cgc = get_or_create_cgrp_ctx(cgrp))) {
+		if (may_fail)
+			return -ENOMEM;
 		scx_bpf_error("cgrp_ctx creation failed for cgid %llu", cgrp->kn->id);
 		return -ENOENT;
 	}
@@ -1589,8 +1600,9 @@ static int init_cgrp_ctx(struct cgroup *cgrp)
 
 /*
  * Initialize cgroup and all its ancestors. Handles dying cgroups gracefully.
+ * See init_cgrp_ctx() for @may_fail.
  */
-static int init_cgrp_ctx_with_ancestors(struct cgroup *cgrp)
+static int init_cgrp_ctx_with_ancestors(struct cgroup *cgrp, bool may_fail)
 {
 	u32 target_level = cgrp->level;
 	u32 level;
@@ -1613,7 +1625,7 @@ static int init_cgrp_ctx_with_ancestors(struct cgroup *cgrp)
 
 		/* Skip if dying or already initialized */
 		if (!cgrp_is_dying(ancestor) && !lookup_cgrp_ctx_fallible(ancestor)) {
-			ret = init_cgrp_ctx(ancestor);
+			ret = init_cgrp_ctx(ancestor, may_fail);
 			if (ret)
 				return ret;
 		}
@@ -1623,7 +1635,7 @@ static int init_cgrp_ctx_with_ancestors(struct cgroup *cgrp)
 	if (lookup_cgrp_ctx_fallible(cgrp))
 		return 0;
 
-	return init_cgrp_ctx(cgrp);
+	return init_cgrp_ctx(cgrp, may_fail);
 }
 
 s32 BPF_STRUCT_OPS(mitosis_cgroup_init, struct cgroup *cgrp, struct scx_cgroup_init_args *args)
@@ -1648,10 +1660,24 @@ void BPF_STRUCT_OPS(mitosis_cgroup_move, struct task_struct *p, struct cgroup *f
 SEC("tp_btf/cgroup_mkdir")
 int BPF_PROG(tp_cgroup_mkdir, struct cgroup *cgrp, const char *cgrp_path)
 {
+	bool starting = !READ_ONCE(cgrp_ctxs_ready);
 	int ret;
 
-	ret = init_cgrp_ctx_with_ancestors(cgrp);
-	if (ret) {
+	/*
+	 * Cgroup tracepoints run with interrupts disabled. On kernels that
+	 * allocate cgroup storage from a per-CPU cache refilled by irq_work,
+	 * the cache cannot be refilled during the call, so the call can create
+	 * only as many cgrp_ctxs as the cache holds, as few as four.
+	 *
+	 * That is always enough once mitosis_init() has walked the hierarchy,
+	 * as only the new cgroup lacks a cgrp_ctx then. Before that, every
+	 * ancestor may lack one too. Failing is fine in that case: the walk has
+	 * not reached the first ancestor without a cgrp_ctx, or that ancestor
+	 * would have one, so it still visits the ancestors and the new cgroup,
+	 * and creates what is missing with interrupts enabled.
+	 */
+	ret = init_cgrp_ctx_with_ancestors(cgrp, starting);
+	if (ret && !(starting && ret == -ENOMEM)) {
 		scx_bpf_error("tp_cgroup_mkdir: init_cgrp_ctx_with_ancestors failed for cgid %llu: %d", cgrp->kn->id,
 			      ret);
 	}
@@ -1755,7 +1781,7 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(mitosis_init_task, struct task_struct *p, struct sc
 	}
 
 	/* Ensure cgroup hierarchy is initialized (handles ancestors + this cgroup) */
-	ret = init_cgrp_ctx_with_ancestors(cgrp);
+	ret = init_cgrp_ctx_with_ancestors(cgrp, false);
 	if (ret) {
 		scx_bpf_error("init_cgrp_ctx_with_ancestors() failed");
 		return ret;
@@ -1978,7 +2004,8 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(mitosis_init)
 	 * Initialize cgrp_ctx for all existing cgroups. This replicates SCX
 	 * cgroup_init callback behavior - all cgroups get initialized in
 	 * hierarchical order during scheduler attach. The tracepoint handles new
-	 * cgroups created after attach.
+	 * cgroups created after attach, and those created during the walk
+	 * below a cgroup the walk has passed.
 	 */
 	{
 		struct cgroup *iter_root __free(cgroup) = NULL;
@@ -2010,9 +2037,11 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(mitosis_init)
 				u64 cgid = pos->cgroup->kn->id;
 				struct cgroup *cgrp __free(cgroup) = bpf_cgroup_from_id(cgid);
 				if (cgrp)
-					init_cgrp_ctx(cgrp);
+					init_cgrp_ctx(cgrp, false);
 			}
 		}
+
+		WRITE_ONCE(cgrp_ctxs_ready, true);
 	}
 
 	bpf_for(i, 0, MAX_CELLS)
